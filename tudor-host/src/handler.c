@@ -175,8 +175,13 @@ static void verify_cb(tudor_async_res_t *res, bool success, struct handler_state
 
     //Check success
     if(!success && !state->action.verify.retry) {
-        log_error("Verify action failed!");
-        abort();
+        //The driver aborted the capture (e.g. ERROR_OPERATION_ABORTED / 0x800703E3
+        //from a USB glitch or an out-of-band cancel) without flagging a retry.
+        //This is recoverable: don't kill the whole host process over it - just
+        //re-arm the verify. A genuinely dead device will fail the re-arm below
+        //and still abort, which is the real fatal case.
+        log_warn("Verify action failed without retry flag -> re-arming verify");
+        state->action.verify.retry = true;
     }
 
     //If we're retrying, start again
