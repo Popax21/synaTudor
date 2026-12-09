@@ -239,7 +239,7 @@ static void delete_acked_cb(GObject *src_obj, GAsyncResult *res, gpointer user_d
     GError *error = NULL;
     IPCMessageBuf *msg = g_task_propagate_pointer(task, &error);
     if(!msg) {
-        fpi_device_clear_storage_complete(FP_DEVICE(tdev), error);
+        fpi_device_delete_complete(FP_DEVICE(tdev), error);
         g_slice_free(struct delete_params, params);
         return;
     }
@@ -317,6 +317,10 @@ static void clear_storage_acked_cb(GObject *src_obj, GAsyncResult *res, gpointer
 
 void fpi_device_clear_storage(FpDevice *dev) {
     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(dev);
+    if(fpi_device_get_driver_data(dev) == 0x00d4) {
+        fpi_device_clear_storage_complete(dev, fpi_device_error_new(FP_DEVICE_ERROR_NOT_SUPPORTED));
+        return;
+    }
 
     //Check if host process is dead
     GError *error = NULL;

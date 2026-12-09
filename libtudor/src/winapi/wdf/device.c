@@ -329,6 +329,11 @@ __winfnc NTSTATUS WdfDeviceCreate(WDF_DRIVER_GLOBALS *globals, struct wdf_device
 }
 WDFFUNC(WdfDeviceCreate, 25)
 
+__winfnc void WdfDeviceSetPnpCapabilities(WDF_DRIVER_GLOBALS *globals, WDFOBJECT device_obj, const void *capabilities) {
+    // The libusb backend has no Windows Plug and Play manager to report capabilities to.
+}
+WDFFUNC(WdfDeviceSetPnpCapabilities, 33)
+
 __winfnc NTSTATUS WdfDeviceAssignS0IdleSettings(WDF_DRIVER_GLOBALS *globals, WDFOBJECT device_obj, void *settings) { return STATUS_SUCCESS; }
 WDFFUNC(WdfDeviceAssignS0IdleSettings, 16)
 

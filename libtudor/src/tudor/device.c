@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <unistd.h>
 #include "internal.h"
 
@@ -55,6 +56,31 @@ static void tudor_cleanup(struct tudor_device *device, OVERLAPPED *ovlp, struct 
     winwdf_destroy_object((WDFOBJECT) req);
 }
 
+bool tudor_use_vendor_storage;
+
+#define HAS_STORAGE_CALLBACK(storage, member) \
+    ((storage)->Size >= offsetof(WINBIO_STORAGE_INTERFACE, member) + sizeof((storage)->member) && \
+     (storage)->member)
+
+static WINBIO_STORAGE_INTERFACE *select_storage_adapter(void) {
+    if(!tudor_use_vendor_storage) return tudor_storage_adapter;
+
+    api_WbioQueryStorageInterface query = (api_WbioQueryStorageInterface)
+        find_dll_export(&tudor_adapter_dll->image, "WbioQueryStorageInterface");
+    WINBIO_STORAGE_INTERFACE *storage = NULL;
+    if(!query || query(&storage) != ERROR_SUCCESS || !storage ||
+       !HAS_STORAGE_CALLBACK(storage, GetCurrentRecord) ||
+       !storage->Attach || !storage->Detach || !storage->ClearContext ||
+       !storage->OpenDatabase || !storage->CloseDatabase ||
+       !storage->AddRecord || !storage->QueryBySubject || !storage->QueryByContent) {
+        log_error("Synaptics storage interface lacks required callbacks");
+        return NULL;
+    }
+
+    log_debug("Using Synaptics storage adapter");
+    return storage;
+}
+
 bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, struct tudor_device_state *state) {
     HRESULT hres;
     NTSTATUS status;
@@ -64,6 +90,9 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
     cant_fail_ret(pthread_mutex_init(&device->records_lock, NULL));
     device->records_head = NULL;
     device->result_records_head = device->result_records_cursor = NULL;
+
+    WINBIO_STORAGE_INTERFACE *storage = select_storage_adapter();
+    if(!storage) return false;
 
     //Reset the USB device
     int usb_err;
@@ -101,21 +130,23 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
     *device->pipeline = (WINBIO_PIPELINE) {0};
     device->pipeline->EngineInterface = tudor_engine_adapter;
     device->pipeline->SensorInterface = tudor_sensor_adapter;
-    device->pipeline->StorageInterface = tudor_storage_adapter;
+    device->pipeline->StorageInterface = storage;
     device->pipeline->SensorHandle = device->winbio_file = winio_create_file(device, true, NULL, NULL, (winio_devctrl_fnc*) tudor_devctrl, (winio_cancel_fnc*) tudor_cancel, (winio_cleanup_fnc*) tudor_cleanup, NULL);
     device->pipeline->EngineHandle = INVALID_HANDLE_VALUE;
     device->pipeline->StorageHandle = INVALID_HANDLE_VALUE;
-    device->pipeline->StorageContext = device;
+    if(!tudor_use_vendor_storage) device->pipeline->StorageContext = device;
 
     log_debug("Attaching interfaces to pipeline...");
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Attach, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Attach, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Attach, device->pipeline);
+    WINBIO_CALL_PIPELINE(storage->Attach, device->pipeline);
 
     log_debug("Initializing pipeline interfaces...");
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->PipelineInit, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->PipelineInit, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->PipelineInit, device->pipeline);
+    if(HAS_STORAGE_CALLBACK(storage, PipelineInit)) {
+        WINBIO_CALL_PIPELINE(storage->PipelineInit, device->pipeline);
+    }
 
     //Reset the sensor
     log_debug("Resetting sensor...");
@@ -125,7 +156,15 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
     log_debug("Activating pipeline...");
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Activate, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Activate, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Activate, device->pipeline);
+    if(HAS_STORAGE_CALLBACK(storage, Activate)) {
+        WINBIO_CALL_PIPELINE(storage->Activate, device->pipeline);
+    }
+
+    if(tudor_use_vendor_storage) {
+        // Database identifier and empty connection settings from the Dynabook INF.
+        GUID database_id = DEFINE_GUID(06259fa2, ef91, 45a7, 87aa, 398b9a718d82);
+        WINBIO_CALL_PIPELINE(storage->OpenDatabase, device->pipeline, &database_id, u"", u"");
+    }
 
     //Check the sensor status
     log_debug("Checking sensor status...");
@@ -139,27 +178,49 @@ bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, stru
     return true;
 }
 
+bool tudor_delete_vendor_record(struct tudor_device *device, RECGUID guid, enum tudor_finger finger) {
+    WINBIO_STORAGE_INTERFACE *storage = device->pipeline->StorageInterface;
+    if(!tudor_use_vendor_storage || !HAS_STORAGE_CALLBACK(storage, DeleteRecord)) return false;
+
+    winmodule_set_cur(&tudor_adapter_dll->module);
+    WINBIO_IDENTITY identity = { .Type = WINBIO_ID_TYPE_GUID };
+    memcpy(&identity.TemplateGuid, &guid, sizeof(guid));
+    HRESULT result = storage->DeleteRecord(device->pipeline, &identity, (UCHAR) finger);
+    if(result == ERROR_SUCCESS || result == WINBIO_E_DATABASE_NO_SUCH_RECORD) return true;
+    log_error("Synaptics storage DeleteRecord returned 0x%x", result);
+    return false;
+}
+
 bool tudor_close(struct tudor_device *device) {
     HRESULT hres;
 
     winmodule_set_cur(&tudor_adapter_dll->module);
 
+    WINBIO_STORAGE_INTERFACE *storage = device->pipeline->StorageInterface;
+
     //Deactivate the pipeline
     log_debug("Deactivating pipeline...");
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Deactivate, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Deactivate, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Deactivate, device->pipeline);
+    if(HAS_STORAGE_CALLBACK(storage, Deactivate)) {
+        WINBIO_CALL_PIPELINE(storage->Deactivate, device->pipeline);
+    }
+    if(tudor_use_vendor_storage) {
+        WINBIO_CALL_PIPELINE(storage->CloseDatabase, device->pipeline);
+    }
 
     //Uninitialize the pipeline
     log_debug("Uninitializing pipeline interfaces...");
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->PipelineCleanup, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->PipelineCleanup, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->PipelineCleanup, device->pipeline);
+    if(HAS_STORAGE_CALLBACK(storage, PipelineCleanup)) {
+        WINBIO_CALL_PIPELINE(storage->PipelineCleanup, device->pipeline);
+    }
 
     log_debug("Detaching interfaces from pipeline...");
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->Detach, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->Detach, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->Detach, device->pipeline);
+    WINBIO_CALL_PIPELINE(storage->Detach, device->pipeline);
     free(device->pipeline);
 
     winhandle_destroy(device->winbio_file);
@@ -199,7 +260,7 @@ bool tudor_enroll_start(struct tudor_device *device, RECGUID guid, enum tudor_fi
     //Follow https://docs.microsoft.com/en-us/windows/win32/secbiomet/adapter-workflow - WinBioEnrollBegin
     WINBIO_CALL_PIPELINE(tudor_sensor_adapter->ClearContext, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->ClearContext, device->pipeline);
-    WINBIO_CALL_PIPELINE(tudor_storage_adapter->ClearContext, device->pipeline);
+    WINBIO_CALL_PIPELINE(device->pipeline->StorageInterface->ClearContext, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->CreateEnrollment, device->pipeline);
     WINBIO_CALL_PIPELINE(tudor_engine_adapter->SetEnrollmentParameters, device->pipeline, &(WINBIO_EXTENDED_ENROLLMENT_PARAMETERS) {
         .Size = sizeof(WINBIO_EXTENDED_ENROLLMENT_PARAMETERS),

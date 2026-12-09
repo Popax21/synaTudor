@@ -183,16 +183,27 @@ int main() {
     }
     log_info("Opened USB device");
 
+    struct libusb_device_descriptor descriptor;
+    if(libusb_get_device_descriptor(libusb_get_device(usb_dev), &descriptor) != 0) {
+        log_error("Couldn't read Tudor device descriptor");
+        return EXIT_FAILURE;
+    }
+    tudor_use_vendor_storage = descriptor.idVendor == 0x06cb && descriptor.idProduct == 0x00d4;
+
     //Open device
     struct tudor_device dev;
-    struct tudor_device_state state;
+    struct tudor_device_state state = {0};
     if(!tudor_open(&dev, usb_dev, &state)) {
         log_error("Couldn't open tudor device!");
         return EXIT_FAILURE;
     }
     log_info("Opened tudor device");
 
-    //Check that we have determined the sensor name
+    // This built-in model can use vendor storage without requesting pairing data.
+    if(tudor_use_vendor_storage && !has_sensor_name) {
+        snprintf(probe_sensor_name, sizeof(probe_sensor_name), "synaptics-06cb-00d4");
+        has_sensor_name = true;
+    }
     if(!has_sensor_name) {
         log_error("Failed to acquire sensor name!");
         return EXIT_FAILURE;

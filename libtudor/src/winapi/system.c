@@ -76,6 +76,13 @@ __winfnc void GetSystemInfo(SYSTEM_INFO *info) {
 }
 WINAPI(GetSystemInfo)
 
+__winfnc DWORD GetSystemFirmwareTable(DWORD provider, DWORD table_id, void *buffer, DWORD buffer_size) {
+    // The diagnostic host does not expose raw firmware tables to the Windows driver.
+    winerr_set_code(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+WINAPI(GetSystemFirmwareTable)
+
 __winfnc BOOL VerifyVersionInfoW(ULONGLONG condition_mask, DWORD type_mask, ULONGLONG cond_mask) {
     //TODO
     return TRUE;

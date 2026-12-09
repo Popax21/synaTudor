@@ -58,6 +58,8 @@ struct winmodule {
     const char *name;
     const char *cmdline;
     const char **environ;
+    const void *image_base;
+    size_t image_size;
 };
 
 struct winmodule *winmodule_find(const char *name);

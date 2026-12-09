@@ -25,8 +25,12 @@ void cli_main_loop(struct tudor_device *device) {
         puts("  e - enroll finger");
         puts("  v - verify finger");
         puts("  i - identify finger");
-        puts("  q - query information about enrolled fingers");
-        puts("  w - wipe enrolled finger(s)");
+        if(tudor_use_vendor_storage) {
+            puts("  d - delete one diagnostic enrollment from the sensor");
+        } else {
+            puts("  q - query information about enrolled fingers");
+            puts("  w - wipe enrolled finger(s)");
+        }
         puts("  s - shutdown driver");
 
         printf("> ");
@@ -162,6 +166,7 @@ void cli_main_loop(struct tudor_device *device) {
                 } else puts("Found no match");
             } goto cmdend;
             case 'q': {
+                if(tudor_use_vendor_storage) goto cmdend;
                 //Read identity GUID
                 bool all_guids = false;
                 RECGUID guid = {0};
@@ -183,7 +188,38 @@ void cli_main_loop(struct tudor_device *device) {
 
                 cant_fail_ret(pthread_mutex_unlock(&device->records_lock));
             } goto cmdend;
+            case 'd': {
+                if(!tudor_use_vendor_storage) goto cmdend;
+
+                RECGUID guid = {0};
+                printf("Enter diagnostic identity index: ");
+                int identity_read = scanf("%u", &guid.PartA);
+                int ch;
+                while((ch = getchar()) != '\n' && ch != EOF) {}
+                if(identity_read != 1 || ch == EOF) goto cmdend;
+
+                int finger;
+                printf("Enter finger index (1-10): ");
+                int finger_read = scanf("%d", &finger);
+                while((ch = getchar()) != '\n' && ch != EOF) {}
+                if(finger_read != 1 || ch == EOF ||
+                   finger < TUDOR_FINGER_RH_THUMB || finger > TUDOR_FINGER_LH_LITTLE_FINGER) {
+                    puts("Invalid finger index");
+                    goto cmdend;
+                }
+
+                printf("Delete diagnostic identity %u, finger %d from the sensor? [y/N] ",
+                       guid.PartA, finger);
+                int confirmation = getchar();
+                while(confirmation != '\n' && (ch = getchar()) != '\n' && ch != EOF) {}
+                if(confirmation != 'y') goto cmdend;
+
+                puts(tudor_delete_vendor_record(device, guid, (enum tudor_finger) finger)
+                     ? "Diagnostic enrollment removed or already absent"
+                     : "Could not remove diagnostic enrollment");
+            } goto cmdend;
             case 'w': {
+                if(tudor_use_vendor_storage) goto cmdend;
                 //Read identity GUID
                 bool all_guids = false;
                 RECGUID guid = {0};

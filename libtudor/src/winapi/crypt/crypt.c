@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <openssl/ecdsa.h>
 #include <openssl/rand.h>
 #include "crypt.h"
@@ -12,6 +13,26 @@ __winfnc BOOL CryptAcquireContextA(struct crypt_provider **prov, const char *con
     }
 }
 WINAPI(CryptAcquireContextA)
+
+// The adapter's PROV_RSA_FULL context is used for calibration-data hashing.
+static struct crypt_provider crypt_prov_rsa_full_hash;
+
+__winfnc BOOL CryptAcquireContextW(struct crypt_provider **prov, const char16_t *container,
+                                  const char16_t *provider, DWORD prov_type, DWORD flags) {
+    if(prov_type == PROV_RSA_FULL) {
+        *prov = &crypt_prov_rsa_full_hash;
+        return TRUE;
+    }
+    if(prov_type == PROV_RSA_AES) {
+        *prov = &crypt_prov_rsa_aes;
+        return TRUE;
+    }
+
+    log_warn("CryptAcquireContextW: unsupported provider type 0x%x (flags 0x%x)", prov_type, flags);
+    winerr_set_code(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+WINAPI(CryptAcquireContextW)
 
 __winfnc BOOL CryptReleaseContext(struct crypt_provider *prov, DWORD flags) {
     return TRUE;
@@ -33,11 +54,17 @@ __winfnc BOOL CryptImportKey(struct crypt_provider *prov, const BLOBHEADER *data
     if(!key) { winerr_set_errno(); return FALSE; }
     key->prov = prov;
     key->key_data = NULL;
+    key->alg_id = data->aiKeyAlg;
+    memset(key->iv, 0, sizeof(key->iv));
 
     if(data->bType == type_PLAINTEXTKEYBLOB) {
         //Copy plaintext data
         PLAINTEXTKEYBLOB *blob = (PLAINTEXTKEYBLOB*) data;
-        if(data_len < sizeof(PLAINTEXTKEYBLOB) + blob->dwKeySize) { winerr_set_code(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if(data_len < sizeof(*blob) || blob->dwKeySize > data_len - sizeof(*blob)) {
+            free(key);
+            winerr_set_code(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
 
         key->plain_data = malloc(blob->dwKeySize);
         key->plain_size = blob->dwKeySize;
@@ -72,6 +99,85 @@ __winfnc BOOL CryptDestroyKey(struct crypt_key *key) {
     return TRUE;
 }
 WINAPI(CryptDestroyKey)
+
+enum { KP_IV = 1, KP_MODE = 4, CRYPT_MODE_CBC = 1 };
+
+static const EVP_CIPHER *crypt_aes_cbc_cipher(const struct crypt_key *key) {
+    if(!key || !key->plain_data) return NULL;
+    if(key->alg_id == CALG_AES_128 && key->plain_size == 16) return EVP_aes_128_cbc();
+    if(key->alg_id == CALG_AES_192 && key->plain_size == 24) return EVP_aes_192_cbc();
+    if(key->alg_id == CALG_AES_256 && key->plain_size == 32) return EVP_aes_256_cbc();
+    return NULL;
+}
+
+__winfnc BOOL CryptSetKeyParam(struct crypt_key *key, DWORD param, const BYTE *data, DWORD flags) {
+    if(!crypt_aes_cbc_cipher(key) || !data || flags) {
+        winerr_set_code(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if(param == KP_IV) {
+        memcpy(key->iv, data, sizeof(key->iv));
+        return TRUE;
+    }
+    if(param == KP_MODE) {
+        DWORD mode;
+        memcpy(&mode, data, sizeof(mode));
+        if(mode == CRYPT_MODE_CBC) return TRUE;
+    }
+
+    winerr_set_code(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+WINAPI(CryptSetKeyParam)
+
+static BOOL crypt_aes_cbc_update(struct crypt_key *key, struct crypt_hash *hash, BOOL final,
+                                 DWORD flags, BYTE *data, DWORD *size, BOOL encrypt) {
+    const EVP_CIPHER *cipher = crypt_aes_cbc_cipher(key);
+    // The vendor calls these APIs with complete blocks, without hashing or final padding.
+    if(!cipher || hash || final || flags || !data || !size || *size > INT_MAX ||
+       *size % sizeof(key->iv)) {
+        winerr_set_code(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if(!*size) return TRUE;
+
+    BYTE next_iv[sizeof(key->iv)];
+    BYTE *last_block = data + *size - sizeof(next_iv);
+    if(!encrypt) memcpy(next_iv, last_block, sizeof(next_iv));
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    int written = 0;
+    BOOL ok = ctx && EVP_CipherInit_ex(ctx, cipher, NULL, key->plain_data, key->iv, encrypt)
+                  && EVP_CIPHER_CTX_set_padding(ctx, 0)
+                  && EVP_CipherUpdate(ctx, data, &written, data, (int) *size)
+                  && written == (int) *size;
+    EVP_CIPHER_CTX_free(ctx);
+    if(!ok) {
+        winerr_set();
+        return FALSE;
+    }
+
+    memcpy(key->iv, encrypt ? last_block : next_iv, sizeof(key->iv));
+    return TRUE;
+}
+
+__winfnc BOOL CryptEncrypt(struct crypt_key *key, struct crypt_hash *hash, BOOL final,
+                          DWORD flags, BYTE *data, DWORD *size, DWORD capacity) {
+    if(size && *size > capacity) {
+        winerr_set_code(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    return crypt_aes_cbc_update(key, hash, final, flags, data, size, TRUE);
+}
+WINAPI(CryptEncrypt)
+
+__winfnc BOOL CryptDecrypt(struct crypt_key *key, struct crypt_hash *hash, BOOL final,
+                          DWORD flags, BYTE *data, DWORD *size) {
+    return crypt_aes_cbc_update(key, hash, final, flags, data, size, FALSE);
+}
+WINAPI(CryptDecrypt)
+
 
 __winfnc BOOL CryptCreateHash(struct crypt_provider *prov, ALG_ID alg_id, struct crypt_key *key, DWORD flags, struct crypt_hash **out) {
     //Get the algorithm

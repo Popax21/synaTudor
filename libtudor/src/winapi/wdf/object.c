@@ -103,9 +103,18 @@ void wdf_destroy_obj_list(struct wdf_object_list *list) {
     cant_fail_ret(pthread_rwlock_wrlock(&list->lock));
 
     list->dead = true;
-    while(list->head) winwdf_destroy_object(list->head);
-
+    struct wdf_object *child = list->head;
+    list->head = NULL;
     cant_fail_ret(pthread_rwlock_unlock(&list->lock));
+
+    while(child) {
+        struct wdf_object *next = child->next;
+        child->parent_obj = NULL;
+        child->parent_list = NULL;
+        child->prev = child->next = NULL;
+        winwdf_destroy_object(child);
+        child = next;
+    }
 
     //Destroy the lock
     cant_fail_ret(pthread_rwlock_destroy(&list->lock));
