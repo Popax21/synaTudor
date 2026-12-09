@@ -64,18 +64,23 @@ libtudor_src = [
     'src/tudor/reg.c'
 ]
 
-driver_dll_names = [
-    'synaFpAdapter104.dll',
-    'synaWudfBioUsb104.dll'
-]
-
 add_global_arguments('-Wno-incompatible-pointer-types', language : 'c')
 
-driver_dlls = custom_target('driver-download', 
-    output: driver_dll_names,
-    input: ['download_driver.sh', 'installer.sha'],
-    command: [find_program('bash'), '@INPUT0@', '@INPUT1@', '@PRIVATE_DIR@', '@OUTDIR@'] + driver_dll_names
-)
+dynabook_dll_dir = get_option('dynabook_dll_dir')
+dynabook_driver = dynabook_dll_dir != ''
+if dynabook_driver
+    driver_dlls = []
+    foreach dll : ['synaFpAdapter125.dll', 'synaWudfBioUsb125.dll']
+        driver_dlls += [configure_file(input: dynabook_dll_dir / dll, output: dll, copy: true)]
+    endforeach
+else
+    driver_dll_names = ['synaFpAdapter104.dll', 'synaWudfBioUsb104.dll']
+    driver_dlls = custom_target('driver-download',
+        output: driver_dll_names,
+        input: ['download_driver.sh', 'installer.sha'],
+        command: [find_program('bash'), '@INPUT0@', '@INPUT1@', '@PRIVATE_DIR@', '@OUTDIR@'] + driver_dll_names
+    )
+endif
 
 driver_dll_blobs = generator(find_program('ld'),
     output: '@BASENAME@.o',
@@ -83,6 +88,9 @@ driver_dll_blobs = generator(find_program('ld'),
 ).process([driver_dlls])
 
 libtudor_flags = []
+if dynabook_driver
+    libtudor_flags += ['-DDYNABOOK_DRIVER']
+endif
 
 if get_option('DBGIMPORT')
     libtudor_flags += ['-DDBGIMPORT']

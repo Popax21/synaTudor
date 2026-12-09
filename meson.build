@@ -7,6 +7,9 @@ INSTALL_DIR = '/sbin/tudor'
 
 subdir('libtudor')
 subdir('cli')
-subdir('tudor-host')
-subdir('tudor-host-launcher')
-subdir('libfprint-tod')
+
+if get_option('fprintd')
+    subdir('tudor-host')
+    subdir('tudor-host-launcher')
+    subdir('libfprint-tod')
+endif

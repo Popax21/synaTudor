@@ -94,6 +94,17 @@ static void enroll_cb(tudor_async_res_t *res, bool success, struct handler_state
         }
         if(is_dupl) log_warn("Overwritting duplicate enrollment...");
 
+        if(tudor_use_vendor_storage) {
+            // libfprint retains the GUID and finger as a reference to the sensor record.
+            struct ipc_msg_resp_enroll resp = {
+                .type = IPC_MSG_RESP_ENROLL,
+                .done = true
+            };
+            ipc_send_msg(state->ipc_sock, &resp, sizeof(resp));
+            cant_fail_ret(pthread_mutex_unlock(&state->lock));
+            return;
+        }
+
         //Find the resulting record
         cant_fail_ret(pthread_mutex_lock(&state->dev->records_lock));
 
@@ -294,6 +305,12 @@ static inline bool handle_msg(struct handler_state *state, enum ipc_msg_type typ
             if(!msg) { perror("Couldn't allocate ADD_RECORD IPC message buffer"); abort(); }
             size_t rec_size = ipc_recv_msg(state->ipc_sock, msg, type, sizeof(struct ipc_msg_add_record), sizeof(struct ipc_msg_add_record) + IPC_MAX_RECORD_SIZE, NULL) - sizeof(struct ipc_msg_add_record);
 
+            if(tudor_use_vendor_storage) {
+                free(msg);
+                send_ack(state->ipc_sock);
+                break;
+            }
+
             //Add the record
             if(!tudor_add_record(state->dev, msg->guid, msg->finger, msg->record_data, rec_size)) {
                 //Delete the old one first
@@ -318,6 +335,13 @@ static inline bool handle_msg(struct handler_state *state, enum ipc_msg_type typ
             //Receive the message
             struct ipc_msg_del_record msg;
             ipc_recv_msg(state->ipc_sock, &msg, type, sizeof(msg), sizeof(msg), NULL);
+
+            if(tudor_use_vendor_storage) {
+                enum ipc_msg_type reply = tudor_delete_vendor_record(state->dev, msg.guid, msg.finger)
+                    ? IPC_MSG_ACK : IPC_MSG_RECORD_ERROR;
+                ipc_send_msg(state->ipc_sock, &reply, sizeof(reply));
+                break;
+            }
 
             //Delete the record
             int num_recs = tudor_wipe_records(state->dev, &msg.guid, msg.finger);

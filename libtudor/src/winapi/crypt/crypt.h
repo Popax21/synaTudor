@@ -19,6 +19,8 @@ struct crypt_provider {
 struct crypt_key {
     struct crypt_provider *prov;
     void *key_data;
+    ALG_ID alg_id;
+    BYTE iv[16];
 
     void *plain_data;
     size_t plain_size;

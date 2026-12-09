@@ -29,6 +29,22 @@ the functionality:
 - [libfprint-tod](libfprint-tod/README.md): Contains the libfprint module, to be
   loaded by the libfprint TOD fork.
 
+## Dynabook Synaptics reader (06cb:00d4)
+
+Extract `synaFpAdapter125.dll` and `synaWudfBioUsb125.dll` from the Dynabook
+Portégé X40-J Synaptics WBF FP Reader package (6.0.23.1125). Pass the absolute
+path to the directory containing both DLLs when configuring the build.
+
+```sh
+meson setup build-dynabook -Ddynabook_dll_dir=/path/to/extracted/Drivers
+meson compile -C build-dynabook
+```
+
+For a standalone build, add `-Dfprintd=false` to `meson setup`. Run the CLI
+with `-P00d4 -S` to select the reader and its vendor storage adapter. CLI
+enrollments use diagnostic IDs and occupy slots on the reader. The vendor
+mode's `d` command removes a specific diagnostic enrollment.
+
 ## Building / Installation
 The same build system used by libfprint, meson, is used for this project.
 During the first build, the Windows driver is automatically downloaded and

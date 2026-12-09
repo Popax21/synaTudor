@@ -13,8 +13,11 @@ GType fpi_tod_shared_driver_get_type() {
 }
 
 static FpIdEntry tudor_ids[] = {
+#ifdef DYNABOOK_DRIVER
+    { .vid = 0x06cb, .pid = 0x00d4, .driver_data = 0x00d4 },
+#else
     { .vid = 0x06cb, .pid = 0x00be },
-//  { .vid = 0x06cb, .pid = 0x00bd }, //TODO Check if it's also supported
+#endif
     { 0 }
 };
 

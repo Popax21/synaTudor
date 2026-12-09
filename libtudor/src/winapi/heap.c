@@ -39,8 +39,14 @@ WINAPI(HeapAlloc)
 
 __winfnc BOOL HeapFree(HANDLE heap, DWORD flags, void *mem) {
     if(heap != PROC_HEAP_HANDLE) {
-        log_warn("HeapAlloc called with invalid heap handle");
+        log_warn("HeapFree called with invalid heap handle");
         winerr_set();
+        return FALSE;
+    }
+
+    // The low address range is reserved in Windows and cannot contain a heap allocation.
+    if(mem && (uintptr_t) mem < 0x10000) {
+        winerr_set_code(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 

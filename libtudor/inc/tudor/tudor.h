@@ -16,6 +16,7 @@ typedef struct _WINBIO_IDENTITY WINBIO_IDENTITY;
 typedef struct _WINBIO_PIPELINE WINBIO_PIPELINE;
 
 extern bool tudor_log_traces;
+extern bool tudor_use_vendor_storage;
 bool tudor_init();
 bool tudor_shutdown();
 
@@ -93,6 +94,7 @@ struct tudor_device {
 
 bool tudor_open(struct tudor_device *device, libusb_device_handle *usb_dev, struct tudor_device_state *state);
 bool tudor_close(struct tudor_device *device);
+bool tudor_delete_vendor_record(struct tudor_device *device, RECGUID guid, enum tudor_finger finger);
 
 int tudor_wipe_records(struct tudor_device *device, RECGUID *guid, enum tudor_finger finger);
 bool tudor_add_record(struct tudor_device *device, RECGUID guid, enum tudor_finger finger, const void *data, size_t data_size);

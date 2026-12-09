@@ -1,6 +1,7 @@
 #include <sys/types.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <libusb.h>
@@ -79,9 +80,8 @@ static libusb_device_handle *open_sensor_device(libusb_context *usb_ctx, int vid
         break;
     }
 
-    libusb_free_device_list(usb_devs, true);
-
     if(!sensor_dev) {
+        libusb_free_device_list(usb_devs, true);
         log_error("Couldn't find sensor USB device! [vid 0x%04x pid 0x%04x]", vid, pid);
         return NULL;
     }
@@ -89,7 +89,9 @@ static libusb_device_handle *open_sensor_device(libusb_context *usb_ctx, int vid
     //Open the sensor device
     log_info("Opening sensor USB device...");
     libusb_device_handle *sensor_handle;
-    if((usb_err = libusb_open(sensor_dev, &sensor_handle)) != 0) {
+    usb_err = libusb_open(sensor_dev, &sensor_handle);
+    libusb_free_device_list(usb_devs, true);
+    if(usb_err != 0) {
         log_error("Error opening sensor USB device: %d [%s]", usb_err, libusb_error_name(usb_err));
         return NULL;
     }
@@ -97,9 +99,9 @@ static libusb_device_handle *open_sensor_device(libusb_context *usb_ctx, int vid
     return sensor_handle;
 }
 
-static bool libusb_poll_thread_exit = false;
+static atomic_bool libusb_poll_thread_exit = false;
 static void *libusb_poll_thread_func(void *arg) {
-    while(!libusb_poll_thread_exit) {
+    while(!atomic_load(&libusb_poll_thread_exit)) {
         int usb_err;
         if((usb_err = libusb_handle_events((libusb_context*) arg)) != 0) {
             log_warn("Error in libusb polling thread: %d [%s]", usb_err, libusb_error_name(usb_err));
@@ -121,6 +123,7 @@ int main(int argc, char **argv) {
             if(*p == 'v' && LOG_LEVEL > LOG_VERBOSE) LOG_LEVEL--; 
             if(*p == 'q' && LOG_LEVEL < LOG_ERROR) LOG_LEVEL++;
             if(*p == 't') tudor_log_traces = true;
+            if(*p == 'S') tudor_use_vendor_storage = true;
             if(*p == 'V') { sensor_vid = strtol(p+1, NULL, 16); break; }
             if(*p == 'P') { sensor_pid = strtol(p+1, NULL, 16); break; }
         }
@@ -245,12 +248,11 @@ int main(int argc, char **argv) {
     }
     free_pair_data();
 
-    //Close the USB device
-    libusb_poll_thread_exit = true;
-    libusb_close(usb_dev);
-
-    //Shutdown libusb
+    //Stop event handling before closing the USB handle and context.
+    atomic_store(&libusb_poll_thread_exit, true);
+    libusb_interrupt_event_handler(usb_ctx);
     cant_fail_ret(pthread_join(usb_poll_thread, NULL));
+    libusb_close(usb_dev);
     libusb_exit(usb_ctx);
 
     return EXIT_SUCCESS;

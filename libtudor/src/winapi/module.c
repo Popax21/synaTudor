@@ -86,6 +86,16 @@ __winfnc BOOL FreeLibrary(HANDLE handle) {
 }
 WINAPI(FreeLibrary)
 
+__winfnc void FreeLibraryAndExitThread(HANDLE handle, DWORD exit_code) {
+    // Embedded images remain owned by the Tudor driver until global shutdown.
+    if(handle && handle != INVALID_HANDLE_VALUE) {
+        struct winmodule *module = handle->data;
+        if(!module->cmdline) FreeLibrary(handle);
+    }
+    pthread_exit((void*) (uintptr_t) exit_code);
+}
+WINAPI(FreeLibraryAndExitThread)
+
 __winfnc HANDLE GetModuleHandleA(const char *name) {
     struct winmodule *module = (struct winmodule*) winmodule_find(name);
     return module ? module->handle : NULL;
@@ -103,8 +113,18 @@ WINAPI(GetModuleHandleW)
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004
 __winfnc BOOL GetModuleHandleExW(DWORD flags, const char16_t *name, HANDLE *out) {
     if(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
-        log_warn("GetModuleHandleExW called with unsupported flag GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS! [addr=%p]", name);
-        return FALSE;
+        uintptr_t address = (uintptr_t) name;
+        *out = NULL;
+        cant_fail_ret(pthread_rwlock_rdlock(&modules_lock));
+        for(struct winmodule *module = modules_head; module; module = module->next) {
+            uintptr_t base = (uintptr_t) module->image_base;
+            if(module->image_size && address >= base && address - base < module->image_size) {
+                *out = module->handle;
+                break;
+            }
+        }
+        cant_fail_ret(pthread_rwlock_unlock(&modules_lock));
+        return *out != NULL;
     }
 
     char *cname = winstr_to_str(name);
