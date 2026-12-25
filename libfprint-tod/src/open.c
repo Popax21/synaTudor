@@ -39,6 +39,34 @@ static void dispose_dev(FpiDeviceTudor *tdev) {
     g_debug("Disposed tudor device resources");
 }
 
+static void discard_host(FpiDeviceTudor *tdev) {
+    dispose_dev(tdev);
+    tdev->host_has_id = tdev->host_dead = false;
+
+    //Don't share the USB FD with the next host, as it could receive the old one's pending transfers
+    if(tdev->usb_fd >= 0) {
+        close(tdev->usb_fd);
+        tdev->usb_fd = -1;
+    }
+}
+
+bool recover_host(FpiDeviceTudor *tdev, struct host_recovery *recovery, GAsyncReadyCallback callback, gpointer user_data) {
+    if(tdev->host_has_id && !tdev->host_dead) return false;
+    if(tdev->has_canceled || g_cancellable_is_cancelled(fpi_device_get_cancellable(FP_DEVICE(tdev)))) return false;
+
+    //Give up if the host keeps dying
+    gint64 now = g_get_monotonic_time();
+    if(now - recovery->last_time > HOST_RECOVERY_WINDOW_SECS * G_USEC_PER_SEC) recovery->num_attempts = 0;
+    if(recovery->num_attempts >= HOST_RECOVERY_MAX_ATTEMPTS) return false;
+    recovery->num_attempts++;
+    recovery->last_time = now;
+
+    g_info("Tudor host process isn't running, restarting it (attempt %d/%d)", recovery->num_attempts, HOST_RECOVERY_MAX_ATTEMPTS);
+    discard_host(tdev);
+    open_device(tdev, callback, user_data);
+    return true;
+}
+
 static void host_died_signal_cb(GDBusConnection *con, const gchar *sender, const gchar *obj, const gchar *interf, const gchar *signal, GVariant *params, gpointer user_data) {
     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(user_data);
 

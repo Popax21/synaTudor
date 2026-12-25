@@ -1,9 +1,11 @@
 #include "data.h"
 #include "ipc.h"
+#include "open.h"
 #include "identify.h"
 
 struct identify_params {
     FpiDeviceTudor *tdev;
+    struct host_recovery recovery;
 
     GArray *prints;
     int next_print_idx;
@@ -25,6 +27,39 @@ static void clear_identify_print(struct identify_print *print) {
     g_clear_object(&print->record);
 }
 
+static void start_identify(struct identify_params *params);
+static void recovered_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data);
+
+static void fail_identify(struct identify_params *params, GError *error) {
+    FpiDeviceTudor *tdev = params->tdev;
+    unregister_cancel_handler(tdev);
+
+    //If the host process died, restart it and carry on
+    if(recover_host(tdev, &params->recovery, recovered_cb, params)) {
+        g_clear_error(&error);
+        return;
+    }
+
+    fpi_device_identify_complete(FP_DEVICE(tdev), error);
+    free_identify_params(params);
+}
+
+static void recovered_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
+    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(src_obj);
+    struct identify_params *params = (struct identify_params*) user_data;
+
+    //Check for errors, and if we were cancelled in the meantime
+    GError *error = NULL;
+    g_task_propagate_int(G_TASK(res), &error);
+    if(!error) g_cancellable_set_error_if_cancelled(fpi_device_get_cancellable(FP_DEVICE(tdev)), &error);
+    if(error) {
+        fail_identify(params, error);
+        return;
+    }
+
+    start_identify(params);
+}
+
 static void identify_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
     GTask *task = G_TASK(res);
     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(src_obj);
@@ -34,8 +69,7 @@ static void identify_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_
     GError *error = NULL;
     IPCMessageBuf *msg = g_task_propagate_pointer(task, &error);
     if(!msg) {
-        fpi_device_identify_complete(FP_DEVICE(tdev), error);
-        free_identify_params(params);
+        fail_identify(params, error);
         return;
     }
 
@@ -48,8 +82,7 @@ static void identify_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_
         } break;
         case IPC_MSG_RESP_IDENTIFY: {
             if(!check_ipc_msg_size(msg, sizeof(msg->resp_identify), &error)) {
-                fpi_device_identify_complete(FP_DEVICE(tdev), error);
-                free_identify_params(params);
+                fail_identify(params, error);
                 break;
             }
 
@@ -119,8 +152,7 @@ static void identify_acked_cb(GObject *src_obj, GAsyncResult *res, gpointer user
     GError *error = NULL;
     IPCMessageBuf *msg = g_task_propagate_pointer(task, &error);
     if(!msg) {
-        fpi_device_identify_complete(FP_DEVICE(tdev), error);
-        free_identify_params(params);
+        fail_identify(params, error);
         return;
     }
     ipc_msg_buf_free(msg);
@@ -141,15 +173,13 @@ static void load_next_print(struct identify_params *params);
 
 static void load_record_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
     GTask *task = G_TASK(res);
-    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(src_obj);
     struct identify_params *params = (struct identify_params*) user_data;
 
     //Check for errors
     GError *error = NULL;
     TudorRecord *rec = g_task_propagate_pointer(task, &error);
     if(!rec) {
-        fpi_device_identify_complete(FP_DEVICE(tdev), error);
-        free_identify_params(params);
+        fail_identify(params, error);
         return;
     }
 
@@ -197,15 +227,16 @@ static void load_next_print(struct identify_params *params) {
     g_object_unref(rec);
 }
 
+static void start_identify(struct identify_params *params) {
+    //Load all prints (again), starting with the first one
+    for(int i = 0; i < params->prints->len; i++) g_clear_object(&g_array_index(params->prints, struct identify_print, i).record);
+    params->next_print_idx = 0;
+    load_next_print(params);
+}
+
 void fpi_device_tudor_identify(FpDevice *dev) {
     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(dev);
-
-    //Check if host process is dead
-    GError *error = NULL;
-    if(check_host_proc_dead(tdev, &error)) {
-        fpi_device_identify_complete(dev, error);
-        return;
-    }
+    tdev->has_canceled = false;
 
     //Get prints to identify
     GPtrArray *fp_prints;
@@ -223,13 +254,12 @@ void fpi_device_tudor_identify(FpDevice *dev) {
     }
 
     //Create identify params
-    struct identify_params *params = g_slice_new(struct identify_params);
-    *params = (struct identify_params) {
-        .tdev = tdev,
-        .prints = prints,
-        .next_print_idx = 0
-    };
+    struct identify_params *params = g_slice_new0(struct identify_params);
+    params->tdev = tdev;
+    params->prints = prints;
 
-    //Start to load the first print
-    load_next_print(params);
+    //Restart the host process if it isn't running
+    GError *error = NULL;
+    if(check_host_proc_dead(tdev, &error)) fail_identify(params, error);
+    else start_identify(params);
 }
