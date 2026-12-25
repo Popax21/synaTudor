@@ -1,9 +1,11 @@
 #include "data.h"
 #include "ipc.h"
+#include "open.h"
 #include "verify.h"
 
 struct verify_params {
     FpiDeviceTudor *tdev;
+    struct host_recovery recovery;
 
     RECGUID guid;
     enum tudor_finger finger;
@@ -12,6 +14,39 @@ struct verify_params {
 static void free_verify_params(struct verify_params *params) {
     unregister_cancel_handler(params->tdev);
     g_slice_free(struct verify_params, params);
+}
+
+static void start_verify(struct verify_params *params);
+static void recovered_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data);
+
+static void fail_verify(struct verify_params *params, GError *error) {
+    FpiDeviceTudor *tdev = params->tdev;
+    unregister_cancel_handler(tdev);
+
+    //If the host process died, restart it and carry on
+    if(recover_host(tdev, &params->recovery, recovered_cb, params)) {
+        g_clear_error(&error);
+        return;
+    }
+
+    fpi_device_verify_complete(FP_DEVICE(tdev), error);
+    free_verify_params(params);
+}
+
+static void recovered_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
+    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(src_obj);
+    struct verify_params *params = (struct verify_params*) user_data;
+
+    //Check for errors, and if we were cancelled in the meantime
+    GError *error = NULL;
+    g_task_propagate_int(G_TASK(res), &error);
+    if(!error) g_cancellable_set_error_if_cancelled(fpi_device_get_cancellable(FP_DEVICE(tdev)), &error);
+    if(error) {
+        fail_verify(params, error);
+        return;
+    }
+
+    start_verify(params);
 }
 
 static void verify_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
@@ -23,8 +58,7 @@ static void verify_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_da
     GError *error = NULL;
     IPCMessageBuf *msg = g_task_propagate_pointer(task, &error);
     if(!msg) {
-        fpi_device_verify_complete(FP_DEVICE(tdev), error);
-        free_verify_params(params);
+        fail_verify(params, error);
         return;
     }
 
@@ -37,8 +71,7 @@ static void verify_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_da
         } break;
         case IPC_MSG_RESP_VERIFY: {
             if(!check_ipc_msg_size(msg, sizeof(msg->resp_verify), &error)) {
-                fpi_device_verify_complete(FP_DEVICE(tdev), error);
-                free_verify_params(params);
+                fail_verify(params, error);
                 break;
             }
 
@@ -75,8 +108,7 @@ static void verify_acked_cb(GObject *src_obj, GAsyncResult *res, gpointer user_d
     GError *error = NULL;
     IPCMessageBuf *msg = g_task_propagate_pointer(task, &error);
     if(!msg) {
-        fpi_device_verify_complete(FP_DEVICE(tdev), error);
-        free_verify_params(params);
+        fail_verify(params, error);
         return;
     }
     ipc_msg_buf_free(msg);
@@ -102,8 +134,7 @@ static void verify_load_record_cb(GObject *src_obj, GAsyncResult *res, gpointer 
     GError *error = NULL;
     TudorRecord *rec = g_task_propagate_pointer(task, &error);
     if(!rec) {
-        fpi_device_verify_complete(FP_DEVICE(tdev), error);
-        free_verify_params(params);
+        fail_verify(params, error);
         return;
     }
 
@@ -120,40 +151,38 @@ static void verify_load_record_cb(GObject *src_obj, GAsyncResult *res, gpointer 
     send_acked_ipc_msg(tdev, tdev->send_msg, verify_acked_cb, params);
 }
 
-void fpi_device_tudor_verify(FpDevice *dev) {
-    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(dev);
-
-    //Check if host process is dead
-    GError *error = NULL;
-    if(check_host_proc_dead(tdev, &error)) {
-        fpi_device_verify_complete(dev, error);
-        return;
-    }
+static void start_verify(struct verify_params *params) {
+    FpiDeviceTudor *tdev = params->tdev;
 
     //Get print to verify
     FpPrint *print;
-    fpi_device_get_verify_data(dev, &print);
+    fpi_device_get_verify_data(FP_DEVICE(tdev), &print);
 
     //Parse the print data
-    RECGUID guid;
-    enum tudor_finger finger;
     GBytes *data;
-    if(!parse_print_data(tdev, print, &guid, &finger, &data)) {
-        fpi_device_verify_complete(dev, fpi_device_error_new_msg(FP_DEVICE_ERROR_DATA_INVALID, "Invalid print data"));
+    if(!parse_print_data(tdev, print, &params->guid, &params->finger, &data)) {
+        fpi_device_verify_complete(FP_DEVICE(tdev), fpi_device_error_new_msg(FP_DEVICE_ERROR_DATA_INVALID, "Invalid print data"));
+        free_verify_params(params);
         return;
     }
 
-    //Create verify params
-    struct verify_params *params = g_slice_new(struct verify_params);
-    *params = (struct verify_params) {
-        .tdev = tdev,
-        .guid = guid,
-        .finger = finger
-    };
-
     //Load the record
-    TudorRecord *rec = new_record(guid, finger, data, print);
+    TudorRecord *rec = new_record(params->guid, params->finger, data, print);
     g_debug("Loading verify print tudor host record...");
-    load_record(params->tdev, rec, verify_load_record_cb, params);
+    load_record(tdev, rec, verify_load_record_cb, params);
     g_object_unref(rec);
+}
+
+void fpi_device_tudor_verify(FpDevice *dev) {
+    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(dev);
+    tdev->has_canceled = false;
+
+    //Create verify params
+    struct verify_params *params = g_slice_new0(struct verify_params);
+    params->tdev = tdev;
+
+    //Restart the host process if it isn't running
+    GError *error = NULL;
+    if(check_host_proc_dead(tdev, &error)) fail_verify(params, error);
+    else start_verify(params);
 }
